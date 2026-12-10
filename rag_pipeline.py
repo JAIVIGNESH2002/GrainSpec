@@ -104,7 +104,7 @@ def ask(question, tenant_id):
         results = list(search_client.search(
             search_text=question,
             vector_queries=[vector_query],
-            filter=f"tenant_id eq '{safe_tenant}'",
+            # filter=f"tenant_id eq '{safe_tenant}'",
             vector_filter_mode="preFilter",
             top=config.RETRIEVAL_TOP_K,
             select=["id", "title", "content", "source", "tenant_id"]
