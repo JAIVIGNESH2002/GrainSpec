@@ -1,0 +1,233 @@
+# @format
+name: GrainSpec AI CI-CD
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: grainspec-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  software-validation:
+    name: Software and Security Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Run regression tests
+        run: python -m pytest tests/ -v
+
+  ai-evaluation:
+    name: AI Evaluation Gate
+    needs: software-validation
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      AI_ENDPOINT: ${{ vars.AI_ENDPOINT }}
+      LLM_MODEL: ${{ vars.LLM_MODEL }}
+      EMBEDDING_MODEL: ${{ vars.EMBEDDING_MODEL }}
+      SEARCH_ENDPOINT: ${{ vars.SEARCH_ENDPOINT }}
+      SEARCH_INDEX: ${{ vars.SEARCH_INDEX }}
+      ENTRA_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      API_CLIENT_ID: ${{ vars.API_CLIENT_ID }}
+      TENANT_MEMBERSHIPS: "{}"
+      RETRIEVAL_TOP_K: "3"
+      MAX_OUTPUT_TOKENS: "300"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Authenticate to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Execute AI evaluation
+        run: python evaluations/evaluate.py
+
+      - name: Preserve evaluation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-evaluation-report
+          path: evaluations/evaluation_report.json
+
+  build-and-publish:
+    name: Build and Publish Image
+    needs: ai-evaluation
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Build and publish
+        id: publish
+        run: |
+          ACR_NAME="acrgrainspecdev"
+
+          LOGIN_SERVER=$(az acr show \
+            --name "$ACR_NAME" \
+            --query loginServer -o tsv)
+
+          az acr login --name "$ACR_NAME"
+
+          TAG="${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          IMAGE="$LOGIN_SERVER/grainspec:$TAG"
+
+          docker build -t "$IMAGE" .
+
+          docker run --rm "$IMAGE" python -m pip check
+
+          docker push "$IMAGE"
+
+          IMAGE_DIGEST=$(docker inspect \
+            --format='{{index .RepoDigests 0}}' \
+            "$IMAGE")
+
+          echo "image=$IMAGE_DIGEST" >> "$GITHUB_OUTPUT"
+
+  deploy-candidate:
+    name: Deploy Candidate Revision
+    needs: build-and-publish
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      RG: rg-grainspec-dev
+      APP_NAME: ca-grainspec-api-dev
+      IMAGE: ${{ needs.build-and-publish.outputs.image }}
+
+    steps:
+      - name: Authenticate to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Validate safe traffic configuration
+        run: |
+          az containerapp show \
+            -g "$RG" -n "$APP_NAME" -o json > app-state.json
+
+          jq -e '
+            .properties.configuration.activeRevisionsMode == "Multiple"
+            and
+            (
+              .properties.configuration.ingress.traffic
+              | all(.latestRevision != true)
+            )
+          ' app-state.json
+
+      - name: Deploy candidate
+        id: deploy
+        run: |
+          SUFFIX="ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          az containerapp update \
+            -g "$RG" \
+            -n "$APP_NAME" \
+            --image "$IMAGE" \
+            --revision-suffix "$SUFFIX"
+
+          REVISION="${APP_NAME}--${SUFFIX}"
+
+          FQDN=$(az containerapp revision show \
+            -g "$RG" \
+            -n "$APP_NAME" \
+            --revision "$REVISION" \
+            --query properties.fqdn -o tsv)
+
+          test -n "$FQDN"
+
+          echo "url=https://$FQDN" >> "$GITHUB_OUTPUT"
+          echo "revision=$REVISION" >> "$GITHUB_OUTPUT"
+
+      - name: Candidate smoke tests
+        env:
+          URL: ${{ steps.deploy.outputs.url }}
+        run: |
+          curl --fail --silent --show-error \
+            --retry 5 --retry-delay 10 \
+            --max-time 60 "$URL/healthz"
+
+          curl --fail --silent --show-error \
+            --retry 5 --retry-delay 10 \
+            --max-time 60 "$URL/readyz"
+
+          STATUS=$(curl --silent --show-error \
+            --max-time 60 \
+            -o /dev/null -w "%{http_code}" \
+            -X POST "$URL/ask" \
+            -H "Content-Type: application/json" \
+            -d '{"question":"What is the shelf life?"}')
+
+          test "$STATUS" = "401"
+
+      - name: Release summary
+        env:
+          REVISION: ${{ steps.deploy.outputs.revision }}
+          URL: ${{ steps.deploy.outputs.url }}
+        run: |
+          {
+            echo "## GrainSpec Candidate Release"
+            echo "- Commit: $GITHUB_SHA"
+            echo "- Image: $IMAGE"
+            echo "- Revision: $REVISION"
+            echo "- Endpoint: $URL"
+            echo "- Software tests: Passed"
+            echo "- AI evaluation: Passed"
+            echo "- Smoke tests: Passed"
+            echo "- Promotion: Pending manual approval"
+          } >> "$GITHUB_STEP_SUMMARY"
