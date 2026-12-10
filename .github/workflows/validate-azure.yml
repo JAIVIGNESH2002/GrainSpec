@@ -1,0 +1,43 @@
+# @format
+
+name: Validate Azure Federation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Validate Azure authentication
+        run: |
+          az account show \
+            --query "{subscription:name, identity:user.name, type:user.type}" \
+            -o json
+
+      - name: Validate ACR access
+        run: |
+          az acr login --name acrgrainspecdev
+
+      - name: Validate Container Apps access
+        run: |
+          az containerapp show \
+            --resource-group rg-grainspec-dev \
+            --name ca-grainspec-api-dev \
+            --query "{name:name, status:properties.provisioningState}" \
+            -o json
